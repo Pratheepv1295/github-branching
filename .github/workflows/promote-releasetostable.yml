@@ -1,0 +1,59 @@
+name: Promote Release To Stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version to mark stable (e.g. 1.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-creation   # same group, so it never overlaps with branch creation/cleanup
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Promote release to stable
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version: $VERSION (expected X.Y.Z)"
+            exit 1
+          fi
+
+          BRANCH="Release-${VERSION}"
+
+          if [[ -z "$(git ls-remote --heads origin "refs/heads/${BRANCH}")" ]]; then
+            echo "::error::Branch ${BRANCH} does not exist"
+            exit 1
+          fi
+
+          # Remove the previous stable marker(s)
+          OLD_TAGS=$(git ls-remote --tags origin 'refs/tags/stable-*' \
+            | awk '{print $2}' | sed 's#refs/tags/##' || true)
+          for T in $OLD_TAGS; do
+            echo "Removing old stable marker: $T"
+            git push origin --delete "$T"
+          done
+
+          # Mark the new stable release
+          git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+          git tag "stable-${VERSION}" "origin/${BRANCH}"
+          git push origin "refs/tags/stable-${VERSION}"
+
+          echo "## Stable release: ${BRANCH}" >> "$GITHUB_STEP_SUMMARY"
