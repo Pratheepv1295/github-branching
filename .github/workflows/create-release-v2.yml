@@ -1,0 +1,260 @@
+name: Create Release Branch
+
+on:
+  # Requirement 5: manual run asks for MAJOR / MINOR / PATCH
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "Type of change"
+        required: true
+        type: choice
+        default: PATCH
+        options:
+          - MAJOR
+          - MINOR
+          - PATCH
+
+permissions:
+  contents: write
+
+# Only one release-creation run at a time, queue instead of cancel
+concurrency:
+  group: release-creation
+  cancel-in-progress: false
+
+env:
+  SOURCE_BRANCH: dev
+  BRANCH_PREFIX: Release-
+
+jobs:
+
+  # =========================================================
+  # JOB 1: CALCULATE NEXT VERSION
+  # =========================================================
+  prepare:
+    name: 1. Calculate Next Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    outputs:
+      skip: ${{ steps.calc.outputs.skip }}
+      previous_version: ${{ steps.calc.outputs.previous_version }}
+      new_version: ${{ steps.calc.outputs.new_version }}
+      new_branch: ${{ steps.calc.outputs.new_branch }}
+      source_commit: ${{ steps.calc.outputs.source_commit }}
+
+    steps:
+      # Requirement 1: always work from dev
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Calculate next release version
+        id: calc
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump_type }}
+        run: |
+          set -euo pipefail
+
+          SOURCE_COMMIT=$(git rev-parse HEAD)
+
+          # Push to dev => PATCH by default; manual run => user's choice
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            BUMP="${INPUT_BUMP}"
+          else
+            BUMP="PATCH"
+          fi
+
+          # List existing Release-X.Y.Z branches (strict name match, requirement 2)
+          VERSIONS=$(git ls-remote --heads origin "refs/heads/${BRANCH_PREFIX}*" \
+            | awk '{print $2}' \
+            | sed -E "s#^refs/heads/${BRANCH_PREFIX}##" \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V || true)
+
+          SKIP="false"
+          PREVIOUS=""
+
+          if [[ -z "$VERSIONS" ]]; then
+            # Requirement 4: no release yet => initial release
+            NEW_VERSION="1.0.0"
+            echo "No existing release branch found. Creating initial release."
+          else
+            PREVIOUS=$(echo "$VERSIONS" | tail -n1)
+            echo "Latest existing release: ${PREVIOUS}"
+
+            # On push, skip if latest release already points to this dev commit
+            LATEST_SHA=$(git ls-remote origin "refs/heads/${BRANCH_PREFIX}${PREVIOUS}" | cut -f1)
+            if [[ "$EVENT_NAME" == "push" && "$LATEST_SHA" == "$SOURCE_COMMIT" ]]; then
+              echo "Latest release already points at dev HEAD. Skipping."
+              SKIP="true"
+            fi
+
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$PREVIOUS"
+
+            # Requirements 6 and 7
+            case "$BUMP" in
+              MAJOR) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              MINOR) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              PATCH) PATCH=$((PATCH + 1)) ;;
+              *) echo "::error::Invalid bump type: $BUMP"; exit 1 ;;
+            esac
+
+            NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          NEW_BRANCH="${BRANCH_PREFIX}${NEW_VERSION}"
+
+          # Safety: the target branch must not already exist
+          if [[ "$SKIP" == "false" ]] && \
+             [[ -n "$(git ls-remote --heads origin "refs/heads/${NEW_BRANCH}")" ]]; then
+            echo "::error::Branch ${NEW_BRANCH} already exists"
+            exit 1
+          fi
+
+          {
+            echo "skip=${SKIP}"
+            echo "previous_version=${PREVIOUS}"
+            echo "new_version=${NEW_VERSION}"
+            echo "new_branch=${NEW_BRANCH}"
+            echo "source_commit=${SOURCE_COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Bump type     : ${BUMP}"
+          echo "Previous      : ${PREVIOUS:-none}"
+          echo "New branch    : ${NEW_BRANCH}"
+          echo "Source commit : ${SOURCE_COMMIT}"
+
+
+  # =========================================================
+  # JOB 2: CREATE & PUSH RELEASE BRANCH
+  # =========================================================
+  create-release-branch:
+    name: 2. Create Release Branch
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_commit }}
+          fetch-depth: 0
+
+      - name: Create and push release branch
+        env:
+          NEW_BRANCH: ${{ needs.prepare.outputs.new_branch }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+
+          git checkout -b "${NEW_BRANCH}" "${SOURCE_COMMIT}"
+          git push origin "refs/heads/${NEW_BRANCH}"
+
+          echo "Created ${NEW_BRANCH} from dev @ ${SOURCE_COMMIT}"
+
+
+  # =========================================================
+  # JOB 3: RETIRE OLD RELEASES (KEEP ONLY N AND N-1)
+  # =========================================================
+  retire-old-releases:
+    name: 3. Retire Old Release Branches
+    runs-on: ubuntu-latest
+    needs:
+      - prepare
+      - create-release-branch
+    if: needs.prepare.outputs.skip != 'true'
+    timeout-minutes: 5
+
+    outputs:
+      deleted: ${{ steps.cleanup.outputs.deleted }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete release branches older than N-1
+        id: cleanup
+        run: |
+          set -euo pipefail
+
+          KEEP=2
+
+          VERSIONS=$(git ls-remote --heads origin "refs/heads/${BRANCH_PREFIX}*" \
+            | awk '{print $2}' \
+            | sed -E "s#^refs/heads/${BRANCH_PREFIX}##" \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V || true)
+
+          TOTAL=$(printf '%s\n' "$VERSIONS" | grep -c . || true)
+          echo "Release branches found: ${TOTAL}"
+          echo "$VERSIONS"
+
+          DELETED=""
+
+          if [[ "$TOTAL" -gt "$KEEP" ]]; then
+            TO_DELETE=$(echo "$VERSIONS" | head -n $((TOTAL - KEEP)))
+
+            for V in $TO_DELETE; do
+              echo "Deleting ${BRANCH_PREFIX}${V}"
+              git push origin --delete "${BRANCH_PREFIX}${V}"
+              DELETED="${DELETED}${BRANCH_PREFIX}${V} "
+            done
+          else
+            echo "Nothing to delete."
+          fi
+
+          echo "deleted=${DELETED:-none}" >> "$GITHUB_OUTPUT"
+
+
+  # =========================================================
+  # JOB 4: SUMMARY
+  # =========================================================
+  release-summary:
+    name: 4. Release Summary
+    runs-on: ubuntu-latest
+    needs:
+      - prepare
+      - create-release-branch
+      - retire-old-releases
+    if: always() && needs.prepare.result == 'success'
+    timeout-minutes: 5
+
+    steps:
+      - name: Generate summary
+        env:
+          SKIP: ${{ needs.prepare.outputs.skip }}
+          NEW_BRANCH: ${{ needs.prepare.outputs.new_branch }}
+          PREVIOUS: ${{ needs.prepare.outputs.previous_version }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
+          DELETED: ${{ needs.retire-old-releases.outputs.deleted }}
+          TRIGGER: ${{ github.event_name }}
+          BUMP: ${{ inputs.bump_type }}
+          CREATE_RESULT: ${{ needs.create-release-branch.result }}
+        run: |
+          {
+            if [[ "$SKIP" == "true" ]]; then
+              echo "## Release Skipped"
+              echo ""
+              echo "Latest release branch already points to the current dev commit."
+            elif [[ "$CREATE_RESULT" == "success" ]]; then
+              echo "## Release Branch Created"
+              echo ""
+              echo "- Trigger: ${TRIGGER}"
+              echo "- Bump type: ${BUMP:-PATCH (auto)}"
+              echo "- Previous release: ${PREVIOUS:-none}"
+              echo "- New release branch: ${NEW_BRANCH}"
+              echo "- Source branch: dev"
+              echo "- Source commit: ${SOURCE_COMMIT}"
+              echo "- Retired branches: ${DELETED:-none}"
+            else
+              echo "## Release Branch Creation Failed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
