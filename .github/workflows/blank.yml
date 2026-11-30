@@ -1,0 +1,305 @@
+
+name: Create Release Branch v1
+
+on:
+  workflow_dispatch:
+    inputs:
+      change_type:
+        description: "Select the release change type"
+        required: true
+        type: choice
+        options:
+          - MAJOR
+          - MINOR
+          - PATCH
+        default: PATCH
+
+permissions:
+  contents: write
+
+# Prevent simultaneous release creations.
+concurrency:
+  group: release-branch-creation
+  cancel-in-progress: false
+
+jobs:
+
+  create-release:
+    name: Create and Maintain Release Branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+
+      # ================================================
+      # STEP 1: CHECKOUT REPOSITORY
+      # ================================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ================================================
+      # STEP 2: CAPTURE LATEST DEV COMMIT
+      # ================================================
+
+      - name: Fetch latest dev
+        run: |
+          set -euo pipefail
+
+          git fetch origin dev
+
+          SOURCE_COMMIT=$(git rev-parse FETCH_HEAD)
+
+          echo "SOURCE_COMMIT=${SOURCE_COMMIT}" >> "$GITHUB_ENV"
+
+          echo "Source branch: dev"
+          echo "Source commit: ${SOURCE_COMMIT}"
+
+      # ================================================
+      # STEP 3: IDENTIFY CHANGE TYPE
+      # ================================================
+
+      - name: Determine release change type
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANGE_TYPE: ${{ inputs.change_type }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            CHANGE_TYPE="$INPUT_CHANGE_TYPE"
+          else
+            # Automatic release on dev push defaults to PATCH.
+            CHANGE_TYPE="PATCH"
+          fi
+
+          if [[ ! "$CHANGE_TYPE" =~ ^(MAJOR|MINOR|PATCH)$ ]]; then
+            echo "::error::Invalid change type: ${CHANGE_TYPE}"
+            exit 1
+          fi
+
+          echo "CHANGE_TYPE=${CHANGE_TYPE}" >> "$GITHUB_ENV"
+
+          echo "Release change type: ${CHANGE_TYPE}"
+
+      # ================================================
+      # STEP 4: IDENTIFY EXISTING RELEASE BRANCHES
+      # ================================================
+
+      - name: Find existing release branches
+        id: releases
+        run: |
+          set -euo pipefail
+
+          git fetch origin --prune
+
+          mapfile -t RELEASE_VERSIONS < <(
+            git ls-remote --heads origin 'refs/heads/Release-*' |
+            awk '{sub("refs/heads/Release-", "", $2); print $2}' |
+            grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
+            sort -Vu || true
+          )
+
+          echo "Existing release branches:"
+
+          if [[ ${#RELEASE_VERSIONS[@]} -eq 0 ]]; then
+            echo "No release branches found."
+          else
+            for VERSION in "${RELEASE_VERSIONS[@]}"; do
+              echo "Release-${VERSION}"
+            done
+          fi
+
+          echo "count=${#RELEASE_VERSIONS[@]}" >> "$GITHUB_OUTPUT"
+
+          # Identify the latest existing release.
+          if [[ ${#RELEASE_VERSIONS[@]} -eq 0 ]]; then
+            echo "LATEST_VERSION=" >> "$GITHUB_OUTPUT"
+          else
+            LATEST_VERSION="${RELEASE_VERSIONS[-1]}"
+            echo "LATEST_VERSION=${LATEST_VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ================================================
+      # STEP 5: CALCULATE NEXT RELEASE VERSION
+      # ================================================
+
+      - name: Calculate next release version
+        id: version
+        env:
+          LATEST_VERSION: ${{ steps.releases.outputs.LATEST_VERSION }}
+          CHANGE_TYPE: ${{ env.CHANGE_TYPE }}
+        run: |
+          set -euo pipefail
+
+          # Initial release
+          if [[ -z "$LATEST_VERSION" ]]; then
+            NEW_VERSION="1.0.0"
+
+            echo "No existing release found."
+            echo "Creating initial release: ${NEW_VERSION}"
+
+          else
+
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_VERSION"
+
+            case "$CHANGE_TYPE" in
+
+              MAJOR)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+
+              MINOR)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+
+              PATCH)
+                PATCH=$((PATCH + 1))
+                ;;
+
+            esac
+
+            NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+
+          fi
+
+          NEW_BRANCH="Release-${NEW_VERSION}"
+
+          echo "NEW_VERSION=${NEW_VERSION}" >> "$GITHUB_ENV"
+          echo "NEW_BRANCH=${NEW_BRANCH}" >> "$GITHUB_ENV"
+
+          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "branch=${NEW_BRANCH}" >> "$GITHUB_OUTPUT"
+
+          echo "================================"
+          echo "Previous version: ${LATEST_VERSION:-None}"
+          echo "Change type: ${CHANGE_TYPE}"
+          echo "New version: ${NEW_VERSION}"
+          echo "New branch: ${NEW_BRANCH}"
+          echo "================================"
+
+      # ================================================
+      # STEP 6: VERIFY NEW RELEASE BRANCH
+      # ================================================
+
+      - name: Check new release branch
+        run: |
+          set -euo pipefail
+
+          if git ls-remote --exit-code origin \
+            "refs/heads/${NEW_BRANCH}" >/dev/null 2>&1; then
+
+            echo "::error::Release branch already exists: ${NEW_BRANCH}"
+            exit 1
+
+          fi
+
+          echo "Release branch does not exist."
+          echo "Ready to create: ${NEW_BRANCH}"
+
+      # ================================================
+      # STEP 7: CREATE RELEASE BRANCH FROM DEV
+      # ================================================
+
+      - name: Create release branch from dev
+        run: |
+          set -euo pipefail
+
+          git checkout -b "${NEW_BRANCH}" "${SOURCE_COMMIT}"
+
+          echo "Release branch created locally."
+          echo "Branch: ${NEW_BRANCH}"
+          echo "Source commit: ${SOURCE_COMMIT}"
+
+      # ================================================
+      # STEP 8: PUSH NEW RELEASE BRANCH
+      # ================================================
+
+      - name: Push release branch
+        run: |
+          set -euo pipefail
+
+          git push origin \
+            "refs/heads/${NEW_BRANCH}:refs/heads/${NEW_BRANCH}"
+
+          echo "Successfully pushed ${NEW_BRANCH}"
+
+      # ================================================
+      # STEP 9: RETAIN ONLY LATEST TWO RELEASES
+      # ================================================
+
+      - name: Remove older release branches
+        env:
+          LATEST_VERSION: ${{ steps.releases.outputs.LATEST_VERSION }}
+        run: |
+          set -euo pipefail
+
+          echo "New release: ${NEW_VERSION}"
+          echo "Previous release: ${LATEST_VERSION:-None}"
+
+          mapfile -t RELEASE_VERSIONS < <(
+            git ls-remote --heads origin 'refs/heads/Release-*' |
+            awk '{sub("refs/heads/Release-", "", $2); print $2}' |
+            grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
+            sort -Vu || true
+          )
+
+          echo "Checking release branches for cleanup..."
+
+          for VERSION in "${RELEASE_VERSIONS[@]}"; do
+
+            # Keep the newly created release.
+            if [[ "$VERSION" == "$NEW_VERSION" ]]; then
+              echo "Keeping new release: Release-${VERSION}"
+              continue
+            fi
+
+            # Keep the previous latest release (N-1).
+            if [[ -n "$LATEST_VERSION" && "$VERSION" == "$LATEST_VERSION" ]]; then
+              echo "Keeping previous release: Release-${VERSION}"
+              continue
+            fi
+
+            # Delete all older release branches.
+            echo "Deleting older release: Release-${VERSION}"
+
+            git push origin --delete "Release-${VERSION}"
+
+          done
+
+          echo "Release branch cleanup completed."
+
+      # ================================================
+      # STEP 10: FINAL RELEASE SUMMARY
+      # ================================================
+
+      - name: Generate release summary
+        env:
+          LATEST_VERSION: ${{ steps.releases.outputs.LATEST_VERSION }}
+        run: |
+          {
+            echo "## Release Branch Created Successfully"
+            echo ""
+            echo "| Details | Value |"
+            echo "|---|---|"
+            echo "| Change Type | ${CHANGE_TYPE} |"
+            echo "| Previous Release | ${LATEST_VERSION:-None} |"
+            echo "| New Release | ${NEW_VERSION} |"
+            echo "| New Branch | ${NEW_BRANCH} |"
+            echo "| Source Branch | dev |"
+            echo "| Source Commit | ${SOURCE_COMMIT} |"
+            echo "| Trigger | ${GITHUB_EVENT_NAME} |"
+            echo ""
+            echo "### Release Branches Maintained"
+            echo "- Release-${NEW_VERSION} (N)"
+            if [[ -n "$LATEST_VERSION" ]]; then
+              echo "- Release-${LATEST_VERSION} (N-1)"
+            fi
+            echo ""
+            echo "Older release branches have been removed."
+          } >> "$GITHUB_STEP_SUMMARY"
